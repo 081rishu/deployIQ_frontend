@@ -218,3 +218,53 @@ it("acquires the microphone once and keeps it warm across turns", async () => {
     audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
   });
 });
+
+it("switching to typing abandons a latched recording without sending or complaining", async () => {
+  class Recorder {
+    static current: Recorder;
+    state = "recording";
+    mimeType = "audio/webm";
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start = vi.fn();
+    stop = vi.fn(() => {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["audio"]) });
+      this.onstop?.();
+    });
+    constructor() {
+      Recorder.current = this;
+    }
+  }
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] }),
+    },
+  });
+  vi.stubGlobal("MediaRecorder", Recorder);
+  vi.stubGlobal(
+    "Blob",
+    class {
+      constructor(_parts: unknown[]) {}
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(5));
+      }
+    },
+  );
+  render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+  Socket.current.open();
+  Socket.current.reply();
+  const sentBefore = Socket.current.sent.length;
+
+  // Tap to latch recording on, then change your mind and type instead.
+  await hold(await screen.findByLabelText("Hold to speak"), 50);
+  await waitFor(() => expect(Recorder.current.start).toHaveBeenCalled());
+  fireEvent.click(screen.getByText("Type instead"));
+
+  // The recorder is released rather than left running...
+  await waitFor(() => expect(Recorder.current.stop).toHaveBeenCalled());
+  // ...the abandoned audio is not sent...
+  expect(Socket.current.sent.length).toBe(sentBefore);
+  // ...and the user is not told we "did not catch" something they never sent.
+  expect(screen.queryByRole("alert")).toBeNull();
+});

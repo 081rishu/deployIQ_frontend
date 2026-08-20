@@ -66,7 +66,8 @@ export function Interview({
     // the button appeared dead.
     stream = useRef<MediaStream | null>(null),
     pressStarted = useRef(0),
-    latched = useRef(false);
+    latched = useRef(false),
+    cancelRecordingRef = useRef<(() => void) | null>(null);
   // Keeps the latest state reachable from websocket callbacks. The effect
   // below runs once, so anything it closes over is frozen at mount; reading
   // `state` there would test the interview as it was on turn one.
@@ -212,6 +213,24 @@ export function Interview({
   // milliseconds and produced an empty blob, which read as a dead button.
   const HOLD_MS = 400;
 
+  // Abandon a recording without sending or complaining. Switching to typing
+  // mid-recording used to leave the recorder running and then surface "we did
+  // not catch that" for audio the user never intended to send.
+  const cancelRecording = () => {
+    pointerHeld.current = false;
+    latched.current = false;
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    setListenMode("idle");
+    if (recorder && recorder.state === "recording") {
+      recorder.onstop = null;
+      recorder.stop();
+    }
+    chunksRef.current = [];
+  };
+
+  cancelRecordingRef.current = cancelRecording;
+
   const stopRecording = () => {
     pointerHeld.current = false;
     latched.current = false;
@@ -278,6 +297,8 @@ export function Interview({
       window.removeEventListener("pointercancel", onUp);
     };
   });
+
+  useEffect(() => () => cancelRecordingRef.current?.(), []);
 
   const startRecording = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -353,7 +374,7 @@ export function Interview({
         </span>
       </header>
       <section className="mt-5 flex min-h-0 flex-1 flex-col rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[var(--line)] md:p-7">
-        <div className="flex shrink-0 flex-col items-center justify-center py-4 text-center">
+        <div className="flex max-h-[45%] shrink flex-col items-center justify-center overflow-y-auto py-4 text-center">
           <div
             className={`pulse mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-[var(--brand-soft)] text-3xl text-[var(--brand)]`}
           >
@@ -391,7 +412,7 @@ export function Interview({
         <div
           aria-live="polite"
           data-testid="transcript"
-          className="mt-4 min-h-0 flex-1 space-y-4 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
+          className="mt-4 min-h-[7rem] flex-1 space-y-4 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
         >
           {turns.map((t, i) => (
             <div key={i} className={t.speaker === "You" ? "text-right" : ""}>
@@ -423,7 +444,10 @@ export function Interview({
               {listenMode === "latched" ? "Tap to stop" : "Hold to speak"}
             </button>
             <button
-              onClick={() => setMode("text")}
+              onClick={() => {
+                cancelRecording();
+                setMode("text");
+              }}
               className="rounded-full border border-[var(--line)] px-5 py-3"
             >
               Type instead
