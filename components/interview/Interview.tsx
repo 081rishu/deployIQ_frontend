@@ -203,6 +203,15 @@ export function Interview({
               : raw.message || "Voice service error",
           );
         if (raw.type === "pong") return;
+        if (raw.type === "turn_error") {
+          // The turn failed but the interview did not. Return to ready so the
+          // answer can simply be given again, instead of stranding the user
+          // in an error state with the speak button disabled.
+          setError(String(raw.message || "That answer could not be processed."));
+          setVoice("ready");
+          setListenMode("idle");
+          return;
+        }
         if (raw.type === "ready") {
           // Resume acknowledgement. The state is the one we sent and the
           // greeting is already rendered, so play the audio and stop there —
