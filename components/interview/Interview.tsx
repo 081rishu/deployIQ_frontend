@@ -100,9 +100,17 @@ export function Interview({
   };
   useEffect(() => {
     if (!navigator.mediaDevices?.getUserMedia) return;
+    // StrictMode runs this setup, its cleanup, then the setup again. The
+    // cleanup used to stop the tracks of the very stream it had just acquired,
+    // and whether stream.current ended up pointing at the live stream or the
+    // killed one came down to promise ordering. A MediaRecorder built on a
+    // stream with ended tracks emits no data at all, so the user could speak
+    // for as long as they liked and the blob came back empty.
+    let cancelled = false;
+    let acquired: MediaStream | null = null;
     // Echo cancellation matters here specifically: DeployIQ's own replies play
     // through the speakers while the microphone is live.
-    mic.current = navigator.mediaDevices
+    const pending = navigator.mediaDevices
       .getUserMedia({
         audio: {
           echoCancellation: true,
@@ -112,19 +120,29 @@ export function Interview({
         },
       })
       .then((s) => {
+        acquired = s;
+        if (cancelled) {
+          // This effect instance is already gone; release rather than publish.
+          s.getTracks().forEach((t) => t.stop());
+          throw new Error("microphone acquisition superseded");
+        }
         stream.current = s;
         return s;
-      })
-      .catch((err) => {
-        mic.current = null;
-        throw err;
       });
+    mic.current = pending;
     // Surface nothing yet: a refused permission should be reported when the
     // user actually tries to speak, not as a banner before they have acted.
-    mic.current.catch(() => {});
-    const held = mic.current;
+    pending.catch(() => {
+      if (mic.current === pending) mic.current = null;
+    });
     return () => {
-      void held?.then((s) => s.getTracks().forEach((t) => t.stop())).catch(() => {});
+      cancelled = true;
+      if (acquired) {
+        acquired.getTracks().forEach((t) => t.stop());
+        // Never leave a dead stream published as the live one.
+        if (stream.current === acquired) stream.current = null;
+      }
+      if (mic.current === pending) mic.current = null;
     };
   }, []);
 

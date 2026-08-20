@@ -1,4 +1,4 @@
-import React from "react";
+import React, { StrictMode } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Interview } from "./Interview";
@@ -293,4 +293,63 @@ it("pausing is reversible and stops listening while it lasts", async () => {
   await waitFor(() =>
     expect((screen.getByLabelText("Hold to speak") as HTMLButtonElement).disabled).toBe(false),
   );
+});
+
+it("under StrictMode the recorder never gets a stream whose tracks were stopped", async () => {
+  class Recorder {
+    static current: Recorder | null = null;
+    static builtOn: { __id: number } | null = null;
+    state = "recording";
+    mimeType = "audio/webm";
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start = vi.fn();
+    stop = vi.fn();
+    constructor(source: unknown) {
+      Recorder.current = this;
+      Recorder.builtOn = source as { __id: number };
+    }
+  }
+  // StrictMode calls getUserMedia twice. In a browser the SECOND call often
+  // resolves first, because the device is already open by then — that is the
+  // interleaving that used to leave a stopped stream published as the live
+  // one. Resolution order is controlled here so the test exercises it rather
+  // than whichever order the mock happens to produce.
+  const tracks: Array<{ id: number; stopped: boolean }> = [];
+  const resolvers: Array<() => void> = [];
+  const getUserMedia = vi.fn().mockImplementation(() => {
+    const track = { id: tracks.length, stopped: false };
+    tracks.push(track);
+    const streamObj = {
+      __id: track.id,
+      getTracks: () => [{ stop: () => (track.stopped = true) }],
+    };
+    return new Promise((resolve) => resolvers.push(() => resolve(streamObj)));
+  });
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+  vi.stubGlobal("MediaRecorder", Recorder);
+
+  render(
+    <StrictMode>
+      <Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />
+    </StrictMode>,
+  );
+  await waitFor(() => expect(resolvers.length).toBe(2));
+  // Second acquisition wins the race, first arrives late.
+  resolvers[1]();
+  await Promise.resolve();
+  resolvers[0]();
+  await waitFor(() => expect(tracks.filter((t) => t.stopped).length).toBeGreaterThan(0));
+
+  Socket.current.open();
+  Socket.current.reply();
+  const button = await screen.findByLabelText("Hold to speak");
+  fireEvent.pointerDown(button);
+  await waitFor(() => expect(Recorder.current?.start).toHaveBeenCalled());
+
+  // Whichever stream the recorder was built on, its tracks must still be live.
+  // Recording on a stopped stream yields an empty blob however long the user
+  // speaks, which is exactly what "the voice isn't going through" looked like.
+  const usedId = Recorder.builtOn!.__id;
+  expect(tracks[usedId].stopped).toBe(false);
 });
