@@ -42,6 +42,7 @@ export function Interview({
     [message, setMessage] = useState(""),
     [listenMode, setListenMode] = useState<"idle" | "latched">("idle"),
     [paused, setPaused] = useState(false),
+    [micReady, setMicReady] = useState(false),
     [turns, setTurns] = useState<Turn[]>(() => [
       ...(initial.acknowledgment
         ? [{ speaker: "DeployIQ" as const, text: initial.acknowledgment }]
@@ -67,7 +68,8 @@ export function Interview({
     stream = useRef<MediaStream | null>(null),
     pressStarted = useRef(0),
     latched = useRef(false),
-    cancelRecordingRef = useRef<(() => void) | null>(null);
+    cancelRecordingRef = useRef<(() => void) | null>(null),
+    pendingTap = useRef(false);
   // Keeps the latest state reachable from websocket callbacks. The effect
   // below runs once, so anything it closes over is frozen at mount; reading
   // `state` there would test the interview as it was on turn one.
@@ -127,6 +129,7 @@ export function Interview({
           throw new Error("microphone acquisition superseded");
         }
         stream.current = s;
+        setMicReady(true);
         return s;
       });
     mic.current = pending;
@@ -140,7 +143,10 @@ export function Interview({
       if (acquired) {
         acquired.getTracks().forEach((t) => t.stop());
         // Never leave a dead stream published as the live one.
-        if (stream.current === acquired) stream.current = null;
+        if (stream.current === acquired) {
+          stream.current = null;
+          setMicReady(false);
+        }
       }
       if (mic.current === pending) mic.current = null;
     };
@@ -260,9 +266,15 @@ export function Interview({
     pointerHeld.current = false;
     // Released before the hold threshold: keep recording and wait for the
     // next tap. The label switches to "Tap to stop" so this is not a guess.
-    if (Date.now() - pressStarted.current < HOLD_MS && recorderRef.current?.state === "recording") {
-      latched.current = true;
-      setListenMode("latched");
+    if (Date.now() - pressStarted.current < HOLD_MS) {
+      if (recorderRef.current?.state === "recording") {
+        latched.current = true;
+        setListenMode("latched");
+        return;
+      }
+      // The device has not arrived yet. Remember the tap so the recorder
+      // latches when it does, instead of being stopped the instant it starts.
+      pendingTap.current = true;
       return;
     }
     stopRecording();
@@ -335,6 +347,7 @@ export function Interview({
     // dropped. Only a failed mount-time acquisition takes the async path.
     if (stream.current) {
       try {
+        pendingTap.current = false;
         buildRecorder(stream.current);
       } catch {
         setError("The microphone could not be started. You can continue by typing.");
@@ -361,7 +374,13 @@ export function Interview({
         }
         buildRecorder(await mic.current);
         // The press may already be over by the time the device arrives.
-        if (!pointerHeld.current && !latched.current) stopRecording();
+        if (pendingTap.current) {
+          pendingTap.current = false;
+          latched.current = true;
+          setListenMode("latched");
+        } else if (!pointerHeld.current && !latched.current) {
+          stopRecording();
+        }
       } catch {
         mic.current = null;
         setError(
@@ -404,20 +423,26 @@ export function Interview({
             aria-live="polite"
             className="mt-4 text-sm font-semibold uppercase tracking-[.14em] text-[var(--brand)]"
           >
-            {paused ? "paused" : voice.replace("_", " ")}
+            {paused
+              ? "paused"
+              : voice === "ready" && !micReady
+                ? "preparing microphone"
+                : voice.replace("_", " ")}
           </p>
           <p className="mt-2 text-xs text-[var(--muted)]">
             {paused
               ? "Paused — resume when you are ready"
-              : voice === "listening"
-                ? listenMode === "latched"
-                  ? "Recording — tap the button again when you have finished"
-                  : "Recording — release when you have finished"
-                : voice === "processing"
-                  ? "Processing your response"
-                  : voice === "speaking"
-                    ? "DeployIQ is speaking"
-                    : "Take your time"}
+              : voice === "ready" && !micReady
+                ? "Getting the microphone ready — you can start typing instead"
+                : voice === "listening"
+                  ? listenMode === "latched"
+                    ? "Recording — tap the button again when you have finished"
+                    : "Recording — release when you have finished"
+                  : voice === "processing"
+                    ? "Processing your response"
+                    : voice === "speaking"
+                      ? "DeployIQ is speaking"
+                      : "Take your time"}
           </p>
           <h1 className="mx-auto mt-3 max-w-2xl text-2xl font-semibold leading-tight md:text-3xl">
             {question ?? "We’re ready when you are."}
