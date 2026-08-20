@@ -76,16 +76,58 @@ export function Interview({
   const stateRef = useRef(initial.state);
   stateRef.current = state;
 
-  const playAudio = (b64: string | undefined, done: () => void) => {
-    if (!b64) {
+  // The interview should speak even when no provider will synthesize for it.
+  // Groq gates its speech model behind terms acceptance and Gemini exposes
+  // none over the OpenAI-compatible endpoint, so a free-tier deployment has
+  // no server voice at all. The browser has had one all along: it costs
+  // nothing, needs no key, starts instantly, and saves ~150KB of mp3 per turn
+  // on the socket. Server audio still wins when it is there, because a
+  // consistent voice beats whatever the operating system happens to provide.
+  const speakLocally = (text: string, done: () => void) => {
+    const synth = typeof window !== "undefined" ? window.speechSynthesis : undefined;
+    if (!synth || !text.trim()) {
       done();
+      return;
+    }
+    try {
+      synth.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.rate = 1.02;
+      utterance.onend = done;
+      utterance.onerror = done;
+      setVoice("speaking");
+      synth.speak(utterance);
+      // Some browsers never fire onend for a long utterance. Without a
+      // ceiling the UI would sit on "speaking" and the mic would stay
+      // disabled, which is worse than cutting the voice short.
+      window.setTimeout(
+        () => {
+          if (synth.speaking) synth.cancel();
+          done();
+        },
+        Math.min(60000, 2500 + text.length * 90),
+      );
+    } catch {
+      done();
+    }
+  };
+
+  const stopSpeaking = () => {
+    player.current?.pause();
+    if (typeof window !== "undefined") window.speechSynthesis?.cancel();
+  };
+
+  const playAudio = (b64: string | undefined, done: () => void, fallbackText = "") => {
+    if (!b64) {
+      speakLocally(fallbackText, done);
       return;
     }
     setVoice("speaking");
     const audio = new Audio(URL.createObjectURL(decodeAudio(b64)));
     player.current = audio;
     audio.onended = done;
-    void audio.play().catch(done);
+    // A server voice that will not play is not a reason to go silent.
+    void audio.play().catch(() => speakLocally(fallbackText, done));
   };
 
   const apply = (r: InterviewResponse | VoiceResponse) => {
@@ -98,7 +140,11 @@ export function Interview({
     if (transcript) setTurns((t) => [...t, { speaker: "You", text: transcript }]);
     if (r.acknowledgment) setTurns((t) => [...t, { speaker: "DeployIQ", text: r.acknowledgment! }]);
     if (r.question) setTurns((t) => [...t, { speaker: "DeployIQ", text: r.question! }]);
-    playAudio(voiceResponse?.audio, () => setVoice(r.stop ? "completed" : "ready"));
+    playAudio(
+      voiceResponse?.audio,
+      () => setVoice(r.stop ? "completed" : "ready"),
+      [r.acknowledgment, r.question].filter(Boolean).join(" "),
+    );
     if (r.stop) onComplete(r.state);
   };
   useEffect(() => {
@@ -164,12 +210,15 @@ export function Interview({
     // cleanup used to close a socket that was still CONNECTING, which surfaced
     // as "closed before the connection is established" and flashed a genuine
     // error banner at the user for a socket nobody was using.
+    const initialSpeech = [initial.acknowledgment, initial.question].filter(Boolean).join(" ");
     let cancelled = false;
     const socket = new WebSocket(url);
     ws.current = socket;
     socket.onopen = () => {
       if (cancelled) return;
       setVoice("ready");
+      // Sent as `speak` for server synthesis, and reused locally when the
+      // deployment has no speech provider.
       // RESUME, not start. /api/interview/start has already run turn one and
       // its greeting is on screen; `start` here would run a second, unrelated
       // interview and duplicate every line of it. `speak` is only what the
@@ -216,7 +265,7 @@ export function Interview({
           // Resume acknowledgement. The state is the one we sent and the
           // greeting is already rendered, so play the audio and stop there —
           // re-applying it is what produced the duplicate transcript.
-          playAudio(raw.audio, () => setVoice("ready"));
+          playAudio(raw.audio, () => setVoice("ready"), initialSpeech);
           return;
         }
         if (raw.type !== "turn") throw new Error("Unexpected voice response.");
@@ -250,6 +299,13 @@ export function Interview({
   // Abandon a recording without sending or complaining. Switching to typing
   // mid-recording used to leave the recorder running and then surface "we did
   // not catch that" for audio the user never intended to send.
+  useEffect(
+    () => () => {
+      if (typeof window !== "undefined") window.speechSynthesis?.cancel();
+    },
+    [],
+  );
+
   const cancelRecording = () => {
     pointerHeld.current = false;
     latched.current = false;
@@ -345,6 +401,9 @@ export function Interview({
     // Clear the previous turn's complaint. A "we did not catch that" from one
     // mistimed tap used to sit on screen for the rest of the session.
     setError("");
+    // Stop the reply mid-sentence when the user starts talking, or the
+    // microphone records DeployIQ's own voice back into the answer.
+    stopSpeaking();
     // Already recording because a previous tap latched it: this tap ends it.
     if (latched.current) {
       stopRecording();

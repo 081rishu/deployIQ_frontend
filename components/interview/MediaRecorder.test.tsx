@@ -353,3 +353,53 @@ it("under StrictMode the recorder never gets a stream whose tracks were stopped"
   const usedId = Recorder.builtOn!.__id;
   expect(tracks[usedId].stopped).toBe(false);
 });
+
+it("speaks the reply locally when the deployment has no speech provider", async () => {
+  const spoken: string[] = [];
+  let cancels = 0;
+  class Utterance {
+    onend: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    rate = 1;
+    constructor(public text: string) {}
+  }
+  vi.stubGlobal("SpeechSynthesisUtterance", Utterance);
+  vi.stubGlobal("speechSynthesis", {
+    speaking: false,
+    cancel: () => {
+      cancels += 1;
+    },
+    speak: (u: Utterance) => {
+      spoken.push(u.text);
+      u.onend?.();
+    },
+  });
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] }),
+    },
+  });
+  render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+  Socket.current.open();
+  // A turn with no audio: Groq gates its speech model, Gemini has none.
+  Socket.current.onmessage?.(
+    new MessageEvent("message", {
+      data: JSON.stringify({
+        ...initial,
+        type: "turn",
+        acknowledgment: "Got it.",
+        question: "How many tickets a month?",
+        speech_unavailable: true,
+      }),
+    }),
+  );
+  await waitFor(() => expect(spoken.length).toBe(1));
+  expect(spoken[0]).toContain("How many tickets a month?");
+  expect(spoken[0]).toContain("Got it.");
+
+  // Starting to speak must cut the reply off, or the microphone records
+  // DeployIQ talking over the user.
+  const before = cancels;
+  fireEvent.pointerDown(await screen.findByLabelText("Hold to speak"));
+  await waitFor(() => expect(cancels).toBeGreaterThan(before));
+});
