@@ -268,3 +268,29 @@ it("switching to typing abandons a latched recording without sending or complain
   // ...and the user is not told we "did not catch" something they never sent.
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("pausing is reversible and stops listening while it lasts", async () => {
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] }),
+    },
+  });
+  render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+  Socket.current.open();
+  Socket.current.reply();
+
+  const speak = await screen.findByLabelText("Hold to speak");
+  await waitFor(() => expect((speak as HTMLButtonElement).disabled).toBe(false));
+
+  // Pausing must not be a one-way door: the control that enters the state has
+  // to be the one that leaves it.
+  fireEvent.click(screen.getByText("Pause"));
+  const resume = await screen.findByText("Resume interview");
+  expect((screen.getByLabelText("Hold to speak") as HTMLButtonElement).disabled).toBe(true);
+
+  fireEvent.click(resume);
+  await waitFor(() => expect(screen.getByText("Pause")).toBeTruthy());
+  await waitFor(() =>
+    expect((screen.getByLabelText("Hold to speak") as HTMLButtonElement).disabled).toBe(false),
+  );
+});

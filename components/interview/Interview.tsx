@@ -15,7 +15,6 @@ type VoiceState =
   | "listening"
   | "processing"
   | "speaking"
-  | "paused"
   | "completed"
   | "error"
   | "disconnected";
@@ -42,6 +41,7 @@ export function Interview({
     [error, setError] = useState(""),
     [message, setMessage] = useState(""),
     [listenMode, setListenMode] = useState<"idle" | "latched">("idle"),
+    [paused, setPaused] = useState(false),
     [turns, setTurns] = useState<Turn[]>(() => [
       ...(initial.acknowledgment
         ? [{ speaker: "DeployIQ" as const, text: initial.acknowledgment }]
@@ -346,8 +346,10 @@ export function Interview({
         if (!pointerHeld.current && !latched.current) stopRecording();
       } catch {
         mic.current = null;
-        setError("Microphone access was not granted. You can continue by typing.");
-        setVoice("paused");
+        setError(
+          "Microphone access was not granted. Allow it and try again, or continue by typing.",
+        );
+        setVoice("ready");
       }
     })();
   };
@@ -384,18 +386,20 @@ export function Interview({
             aria-live="polite"
             className="mt-4 text-sm font-semibold uppercase tracking-[.14em] text-[var(--brand)]"
           >
-            {voice.replace("_", " ")}
+            {paused ? "paused" : voice.replace("_", " ")}
           </p>
           <p className="mt-2 text-xs text-[var(--muted)]">
-            {voice === "listening"
-              ? listenMode === "latched"
-                ? "Recording — tap the button again when you have finished"
-                : "Recording — release when you have finished"
-              : voice === "processing"
-                ? "Processing your response"
-                : voice === "speaking"
-                  ? "DeployIQ is speaking"
-                  : "Take your time"}
+            {paused
+              ? "Paused — resume when you are ready"
+              : voice === "listening"
+                ? listenMode === "latched"
+                  ? "Recording — tap the button again when you have finished"
+                  : "Recording — release when you have finished"
+                : voice === "processing"
+                  ? "Processing your response"
+                  : voice === "speaking"
+                    ? "DeployIQ is speaking"
+                    : "Take your time"}
           </p>
           <h1 className="mx-auto mt-3 max-w-2xl text-2xl font-semibold leading-tight md:text-3xl">
             {question ?? "We’re ready when you are."}
@@ -438,7 +442,7 @@ export function Interview({
               onPointerDown={startRecording}
               onPointerUp={releasePress}
               onPointerCancel={releasePress}
-              disabled={voice !== "ready" && voice !== "listening"}
+              disabled={paused || (voice !== "ready" && voice !== "listening")}
               className="rounded-full bg-[var(--brand)] px-6 py-3 font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
               {listenMode === "latched" ? "Tap to stop" : "Hold to speak"}
@@ -476,8 +480,14 @@ export function Interview({
           </form>
         )}
         <div className="mt-4 flex shrink-0 justify-between border-t pt-4">
-          <button onClick={() => setVoice("paused")} className="text-sm text-[var(--muted)]">
-            Pause
+          <button
+            onClick={() => {
+              if (!paused) cancelRecording();
+              setPaused((p) => !p);
+            }}
+            className="text-sm text-[var(--muted)]"
+          >
+            {paused ? "Resume interview" : "Pause"}
           </button>
           <button onClick={() => onComplete(state)} className="text-sm text-[var(--muted)]">
             End interview
