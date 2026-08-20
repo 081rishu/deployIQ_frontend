@@ -89,6 +89,7 @@ export function Interview({
   };
 
   const apply = (r: InterviewResponse | VoiceResponse) => {
+    setError("");
     setState(r.state);
     setContext(r.context);
     setQuestion(r.question);
@@ -332,6 +333,9 @@ export function Interview({
 
   const startRecording = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.currentTarget.setPointerCapture?.(e.pointerId);
+    // Clear the previous turn's complaint. A "we did not catch that" from one
+    // mistimed tap used to sit on screen for the rest of the session.
+    setError("");
     // Already recording because a previous tap latched it: this tap ends it.
     if (latched.current) {
       stopRecording();
@@ -395,6 +399,7 @@ export function Interview({
     e.preventDefault();
     if (!message.trim()) return;
     const spoken = message;
+    setError("");
     setTurns((t) => [...t, { speaker: "You", text: spoken }]);
     setMessage("");
     try {

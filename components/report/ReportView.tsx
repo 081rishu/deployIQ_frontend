@@ -143,8 +143,10 @@ function Section({ section }: { section: ReportSection }) {
       {section.gaps.length > 0 && (
         <div className="mt-5 rounded-lg border border-[#e8caca] bg-[#fff8f8] p-4">
           <h3 className="font-medium">Gaps and limitations</h3>
-          {section.gaps.map((g) => (
-            <p className="mt-2 text-sm" key={g.label}>
+          {section.gaps.map((g, i) => (
+            // Gap labels are not unique within a section — the registry can
+            // report the same limitation for several candidates.
+            <p className="mt-2 text-sm" key={`${g.kind}-${g.label}-${i}`}>
               <b>{g.label}.</b> {g.detail} {g.consequence}
             </p>
           ))}
