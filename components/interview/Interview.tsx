@@ -41,6 +41,7 @@ export function Interview({
     [voice, setVoice] = useState<VoiceState>("connecting"),
     [error, setError] = useState(""),
     [message, setMessage] = useState(""),
+    [listenMode, setListenMode] = useState<"idle" | "latched">("idle"),
     [turns, setTurns] = useState<Turn[]>(() => [
       ...(initial.acknowledgment
         ? [{ speaker: "DeployIQ" as const, text: initial.acknowledgment }]
@@ -58,7 +59,14 @@ export function Interview({
     // opening words of every answer were never captured and the transcript
     // came back mangled. Holding the promise makes a press effectively
     // instant once the device is warm.
-    mic = useRef<Promise<MediaStream> | null>(null);
+    mic = useRef<Promise<MediaStream> | null>(null),
+    // The resolved stream. Reading it synchronously is the point: awaiting
+    // inside the press handler left a window in which pointerup arrived
+    // before the recorder existed, so the release was silently dropped and
+    // the button appeared dead.
+    stream = useRef<MediaStream | null>(null),
+    pressStarted = useRef(0),
+    latched = useRef(false);
   // Keeps the latest state reachable from websocket callbacks. The effect
   // below runs once, so anything it closes over is frozen at mount; reading
   // `state` there would test the interview as it was on turn one.
@@ -101,6 +109,10 @@ export function Interview({
           autoGainControl: true,
           channelCount: 1,
         },
+      })
+      .then((s) => {
+        stream.current = s;
+        return s;
       })
       .catch((err) => {
         mic.current = null;
@@ -194,71 +206,131 @@ export function Interview({
     // is what keeps the callbacks from going stale.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+  // A press shorter than this is a tap, not a hold. Tapping latches
+  // recording on so the next tap ends it; holding still works as before.
+  // Without this, a click started and stopped the recorder inside a few
+  // milliseconds and produced an empty blob, which read as a dead button.
+  const HOLD_MS = 400;
+
   const stopRecording = () => {
     pointerHeld.current = false;
-    if (recorderRef.current?.state === "recording") recorderRef.current.stop();
+    latched.current = false;
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state === "recording") recorder.stop();
   };
-  const startRecording = async (e: React.PointerEvent<HTMLButtonElement>) => {
+
+  const releasePress = () => {
+    pointerHeld.current = false;
+    // Released before the hold threshold: keep recording and wait for the
+    // next tap. The label switches to "Tap to stop" so this is not a guess.
+    if (Date.now() - pressStarted.current < HOLD_MS && recorderRef.current?.state === "recording") {
+      latched.current = true;
+      setListenMode("latched");
+      return;
+    }
+    stopRecording();
+  };
+
+  const buildRecorder = (source: MediaStream) => {
+    const mimeType = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : "";
+    const recorder = mimeType ? new MediaRecorder(source, { mimeType }) : new MediaRecorder(source);
+    recorderRef.current = recorder;
+    chunksRef.current = [];
+    recorder.ondataavailable = (e) => {
+      if (e.data.size > 0) chunksRef.current.push(e.data);
+    };
+    recorder.onstop = async () => {
+      // The stream is NOT stopped here. Releasing the device after every turn
+      // meant paying the acquisition delay again on the next one.
+      setListenMode("idle");
+      const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
+      if (blob.size < 2000) {
+        setError(
+          "We did not catch that — hold the button while you speak, or tap it once to start and again when you have finished.",
+        );
+        setVoice("ready");
+        return;
+      }
+      setVoice("processing");
+      const buffer = await blob.arrayBuffer();
+      if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(buffer);
+      else {
+        setError("Voice connection was lost. Please type instead.");
+        setVoice("disconnected");
+      }
+    };
+    recorder.start();
+    setVoice("listening");
+  };
+
+  useEffect(() => {
+    // pointerup can land off the button if capture is lost, which previously
+    // left the recorder running with no way to end the turn.
+    const onUp = () => {
+      if (pointerHeld.current) releasePress();
+    };
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+    return () => {
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+  });
+
+  const startRecording = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.currentTarget.setPointerCapture?.(e.pointerId);
+    // Already recording because a previous tap latched it: this tap ends it.
+    if (latched.current) {
+      stopRecording();
+      return;
+    }
     pointerHeld.current = true;
+    pressStarted.current = Date.now();
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       setError("Microphone recording is not supported in this browser. Please type instead.");
       return;
     }
-    try {
-      // Already warm in the normal case, so this resolves in a microtask and
-      // recording starts on the press rather than a few hundred milliseconds
-      // into the answer. Re-requested only if the mount-time attempt failed.
-      if (!mic.current) {
-        mic.current = navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-          },
-        });
+    // Warm device: no await, so there is no window in which a release can be
+    // dropped. Only a failed mount-time acquisition takes the async path.
+    if (stream.current) {
+      try {
+        buildRecorder(stream.current);
+      } catch {
+        setError("The microphone could not be started. You can continue by typing.");
+        setVoice("ready");
       }
-      const stream = await mic.current;
-      const mimeType = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : "";
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-      recorderRef.current = recorder;
-      chunksRef.current = [];
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunksRef.current.push(e.data);
-      };
-      recorder.onstop = async () => {
-        // The stream is NOT stopped here. Releasing the device after every
-        // turn meant paying the acquisition delay again on the next one.
-        const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
-        if (blob.size < 2000) {
-          setError(
-            "We could not capture enough audio. Hold the microphone a little longer or type your response.",
-          );
-          setVoice("ready");
-          return;
-        }
-        setVoice("processing");
-        const buffer = await blob.arrayBuffer();
-        if (ws.current?.readyState === WebSocket.OPEN) ws.current.send(buffer);
-        else {
-          setError("Voice connection was lost. Please type instead.");
-          setVoice("disconnected");
-        }
-      };
-      recorder.start();
-      setVoice("listening");
-      if (!pointerHeld.current) recorder.stop();
-    } catch {
-      mic.current = null;
-      setError("Microphone access was not granted. You can continue by typing.");
-      setVoice("paused");
+      return;
     }
+    void (async () => {
+      try {
+        if (!mic.current) {
+          mic.current = navigator.mediaDevices
+            .getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+                channelCount: 1,
+              },
+            })
+            .then((s) => {
+              stream.current = s;
+              return s;
+            });
+        }
+        buildRecorder(await mic.current);
+        // The press may already be over by the time the device arrives.
+        if (!pointerHeld.current && !latched.current) stopRecording();
+      } catch {
+        mic.current = null;
+        setError("Microphone access was not granted. You can continue by typing.");
+        setVoice("paused");
+      }
+    })();
   };
+
   const textTurn = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!message.trim()) return;
@@ -295,7 +367,9 @@ export function Interview({
           </p>
           <p className="mt-2 text-xs text-[var(--muted)]">
             {voice === "listening"
-              ? "Your turn — hold to speak"
+              ? listenMode === "latched"
+                ? "Recording — tap the button again when you have finished"
+                : "Recording — release when you have finished"
               : voice === "processing"
                 ? "Processing your response"
                 : voice === "speaking"
@@ -339,15 +413,14 @@ export function Interview({
         {mode === "voice" ? (
           <div className="mt-4 flex shrink-0 flex-wrap items-center justify-center gap-3">
             <button
-              aria-label="Hold to speak"
+              aria-label={listenMode === "latched" ? "Tap to stop" : "Hold to speak"}
               onPointerDown={startRecording}
-              onPointerUp={stopRecording}
-              onPointerCancel={stopRecording}
-              onPointerLeave={stopRecording}
+              onPointerUp={releasePress}
+              onPointerCancel={releasePress}
               disabled={voice !== "ready" && voice !== "listening"}
               className="rounded-full bg-[var(--brand)] px-6 py-3 font-medium text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Hold to speak
+              {listenMode === "latched" ? "Tap to stop" : "Hold to speak"}
             </button>
             <button
               onClick={() => setMode("text")}

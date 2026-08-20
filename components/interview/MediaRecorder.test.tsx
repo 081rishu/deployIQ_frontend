@@ -51,15 +51,24 @@ class Socket {
     );
   }
 }
+let now = 0;
+const hold = async (button: HTMLElement, ms: number) => {
+  fireEvent.pointerDown(button);
+  now += ms;
+  fireEvent.pointerUp(button);
+};
 beforeEach(() => {
   process.env.NEXT_PUBLIC_VOICE_WS_URL = "wss://voice";
   vi.stubGlobal("WebSocket", Socket);
+  now = 1_000_000;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
 });
 afterEach(() => {
   // Without this the previous test's tree stays mounted and queries match
   // twice over.
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 it("starts and stops MediaRecorder then sends captured audio as binary", async () => {
   class Recorder {
@@ -98,7 +107,59 @@ it("starts and stops MediaRecorder then sends captured audio as binary", async (
   const button = await screen.findByLabelText("Hold to speak");
   fireEvent.pointerDown(button);
   await waitFor(() => expect(Recorder.current.start).toHaveBeenCalled());
+  now += 1500;
   fireEvent.pointerUp(button);
+  await waitFor(() => expect(Recorder.current.stop).toHaveBeenCalled());
+  await waitFor(() => expect(Socket.current.sent.some((v) => v instanceof ArrayBuffer)).toBe(true));
+});
+
+it("a tap latches recording on, and the next tap ends the turn", async () => {
+  class Recorder {
+    static current: Recorder;
+    state = "recording";
+    mimeType = "audio/webm";
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start = vi.fn();
+    stop = vi.fn(() => {
+      this.state = "inactive";
+      this.ondataavailable?.({ data: new Blob(["audio"]) });
+      this.onstop?.();
+    });
+    constructor() {
+      Recorder.current = this;
+    }
+  }
+  vi.stubGlobal("navigator", {
+    mediaDevices: {
+      getUserMedia: vi.fn().mockResolvedValue({ getTracks: () => [{ stop: vi.fn() }] }),
+    },
+  });
+  vi.stubGlobal("MediaRecorder", Recorder);
+  vi.stubGlobal(
+    "Blob",
+    class {
+      constructor(_parts: unknown[]) {}
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(5));
+      }
+    },
+  );
+  render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+  Socket.current.open();
+  Socket.current.reply();
+  const button = await screen.findByLabelText("Hold to speak");
+
+  // A click is ~50ms. This used to start and immediately stop the recorder,
+  // producing an empty blob, which is why the button looked inert.
+  await hold(button, 50);
+  await waitFor(() => expect(Recorder.current.start).toHaveBeenCalled());
+  expect(Recorder.current.stop).not.toHaveBeenCalled();
+  // The label has to say so, or a latched recording is invisible.
+  const stopButton = await screen.findByLabelText("Tap to stop");
+  expect(stopButton.textContent).toBe("Tap to stop");
+
+  fireEvent.pointerDown(stopButton);
   await waitFor(() => expect(Recorder.current.stop).toHaveBeenCalled());
   await waitFor(() => expect(Socket.current.sent.some((v) => v instanceof ArrayBuffer)).toBe(true));
 });
@@ -141,6 +202,7 @@ it("acquires the microphone once and keeps it warm across turns", async () => {
   for (let turn = 0; turn < 2; turn++) {
     fireEvent.pointerDown(button);
     await waitFor(() => expect(Recorder.instances.length).toBe(turn + 1));
+    now += 1500;
     fireEvent.pointerUp(button);
     await waitFor(() => expect(Recorder.instances[turn].stop).toHaveBeenCalled());
   }
