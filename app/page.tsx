@@ -15,6 +15,7 @@ export default function Home() {
     [terminal, setTerminal] = useState<AssessmentState | null>(null),
     [policy, setPolicy] = useState<"cost_eliminated" | "capacity_retained" | null>(null),
     [report, setReport] = useState<ReportJson | null>(null),
+    [markdown, setMarkdown] = useState<string>(""),
     [error, setError] = useState(""),
     [loading, setLoading] = useState(false);
   const begin = async (e: React.FormEvent) => {
@@ -38,13 +39,14 @@ export default function Home() {
       const r = await runAssessment(terminal, policy);
       if (!r.report_json) throw new Error("The assessment service did not provide a report.");
       setReport(r.report_json);
+      setMarkdown(r.report_markdown ?? "");
       setScreen("report");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Unable to create the assessment report.");
       setScreen("policy");
     }
   };
-  if (screen === "report" && report) return <ReportView report={report} />;
+  if (screen === "report" && report) return <ReportView report={report} markdown={markdown} />;
   if (screen === "interview" && interview)
     return (
       <Interview

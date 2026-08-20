@@ -63,3 +63,75 @@ button {
     }
   }
 }
+
+/* ---------------------------------------------------------------------------
+   Print / "Download PDF".
+   The PDF is the browser's own export of this page rather than a second
+   renderer, so the document a user files can never disagree with the one they
+   reviewed on screen — which matters for a report whose whole claim is that
+   every figure is traceable.
+   --------------------------------------------------------------------------- */
+@media print {
+  @page {
+    margin: 16mm 14mm;
+  }
+
+  /* Provenance badges and gap panels carry meaning in their colour. */
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  html,
+  body {
+    background: #fff;
+  }
+
+  /* Screen-only furniture: controls and the section jump-list. */
+  .no-print,
+  nav {
+    display: none !important;
+  }
+
+  main {
+    max-width: none;
+    padding: 0;
+  }
+
+  article {
+    box-shadow: none !important;
+    --tw-ring-shadow: 0 0 #0000 !important;
+    padding: 0 !important;
+  }
+
+  /* A heading stranded at the foot of a page, or a figure split down the
+     middle, is how a report loses its argument. */
+  h1,
+  h2,
+  h3 {
+    break-after: avoid-page;
+  }
+
+  details,
+  tr,
+  img {
+    break-inside: avoid-page;
+  }
+
+  section {
+    break-before: auto;
+  }
+
+  /* Opened for print by ReportView; show the disclosure content flat rather
+     than behind a twisty. */
+  details > summary {
+    list-style: none;
+  }
+
+  /* A citation is worthless in print if the URL is invisible. */
+  a[href^="http"]::after {
+    content: " (" attr(href) ")";
+    font-size: 0.75em;
+    word-break: break-all;
+  }
+}

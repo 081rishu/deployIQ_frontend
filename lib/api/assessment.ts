@@ -9,5 +9,5 @@ export const runAssessment = (
     labor_realization,
     labor_realization_source: "user",
     enable_narration: true,
-    report_format: "json",
+    report_format: "both",
   });

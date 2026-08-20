@@ -84,7 +84,10 @@ describe("REST contract clients", () => {
           labor_realization: "capacity_retained",
           labor_realization_source: "user",
           enable_narration: true,
-          report_format: "json",
+          // "both", not "json": the report screen offers a Markdown download
+          // and the backend already renders it, so asking for JSON alone
+          // would leave that button with nothing to hand over.
+          report_format: "both",
         }),
       }),
     );

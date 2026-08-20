@@ -1,4 +1,5 @@
 "use client";
+import { useEffect } from "react";
 import type { Figure, ReportJson, ReportSection } from "@/lib/api/contracts";
 
 function value(f: Figure) {
@@ -162,15 +163,69 @@ function Section({ section }: { section: ReportSection }) {
     </section>
   );
 }
-export function ReportView({ report }: { report: ReportJson }) {
+export function ReportView({ report, markdown = "" }: { report: ReportJson; markdown?: string }) {
   const refused = report.mode === "refused";
+
+  // Every figure's derivation, provenance and citations live inside a
+  // collapsed <details>. A print with those closed would drop exactly the
+  // evidence the report exists to carry, so they are opened for the print and
+  // restored afterwards. Bound to the events rather than the button so
+  // Ctrl+P produces the same document.
+  useEffect(() => {
+    const opened: HTMLDetailsElement[] = [];
+    const expand = () => {
+      document.querySelectorAll("details").forEach((d) => {
+        if (!d.open) {
+          d.open = true;
+          opened.push(d);
+        }
+      });
+    };
+    const restore = () => {
+      opened.forEach((d) => (d.open = false));
+      opened.length = 0;
+    };
+    window.addEventListener("beforeprint", expand);
+    window.addEventListener("afterprint", restore);
+    return () => {
+      window.removeEventListener("beforeprint", expand);
+      window.removeEventListener("afterprint", restore);
+    };
+  }, []);
+
+  const downloadMarkdown = () => {
+    const stamp = (report.manifest?.generated_at || "").slice(0, 10) || "report";
+    const blob = new Blob([markdown], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `deployiq-assessment-${stamp}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
   return (
     <main className="mx-auto max-w-6xl px-5 py-8">
       <header className="flex items-center justify-between border-b border-[var(--line)] pb-6">
         <span className="text-lg font-bold tracking-tight">DeployIQ</span>
-        <span className="rounded-full bg-[var(--brand-soft)] px-3 py-1 text-sm capitalize text-[var(--brand)]">
-          {report.mode} assessment
-        </span>
+        <div className="flex items-center gap-3">
+          <span className="rounded-full bg-[var(--brand-soft)] px-3 py-1 text-sm capitalize text-[var(--brand)]">
+            {report.mode} assessment
+          </span>
+          <button
+            onClick={() => window.print()}
+            className="no-print rounded-lg bg-[var(--brand)] px-4 py-2 text-sm font-medium text-white"
+          >
+            Download PDF
+          </button>
+          {markdown && (
+            <button
+              onClick={downloadMarkdown}
+              className="no-print rounded-lg border border-[var(--line)] px-4 py-2 text-sm"
+            >
+              Markdown
+            </button>
+          )}
+        </div>
       </header>
       {refused ? (
         <div className="mt-8 rounded-xl border border-[#e8caca] bg-[#fff8f8] p-6">
