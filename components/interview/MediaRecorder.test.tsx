@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Interview } from "./Interview";
 import type { AssessmentState, InterviewResponse } from "@/lib/api/contracts";
@@ -55,7 +55,12 @@ beforeEach(() => {
   process.env.NEXT_PUBLIC_VOICE_WS_URL = "wss://voice";
   vi.stubGlobal("WebSocket", Socket);
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  // Without this the previous test's tree stays mounted and queries match
+  // twice over.
+  cleanup();
+  vi.unstubAllGlobals();
+});
 it("starts and stops MediaRecorder then sends captured audio as binary", async () => {
   class Recorder {
     static current: Recorder;
@@ -96,4 +101,58 @@ it("starts and stops MediaRecorder then sends captured audio as binary", async (
   fireEvent.pointerUp(button);
   await waitFor(() => expect(Recorder.current.stop).toHaveBeenCalled());
   await waitFor(() => expect(Socket.current.sent.some((v) => v instanceof ArrayBuffer)).toBe(true));
+});
+
+it("acquires the microphone once and keeps it warm across turns", async () => {
+  class Recorder {
+    static instances: Recorder[] = [];
+    state = "recording";
+    mimeType = "audio/webm";
+    ondataavailable: ((e: { data: Blob }) => void) | null = null;
+    onstop: (() => void) | null = null;
+    start = vi.fn();
+    stop = vi.fn(() => {
+      this.ondataavailable?.({ data: new Blob(["audio"]) });
+      this.onstop?.();
+    });
+    constructor() {
+      Recorder.instances.push(this);
+    }
+  }
+  const trackStop = vi.fn();
+  const getUserMedia = vi.fn().mockResolvedValue({ getTracks: () => [{ stop: trackStop }] });
+  vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+  vi.stubGlobal("MediaRecorder", Recorder);
+  vi.stubGlobal(
+    "Blob",
+    class {
+      constructor(_parts: unknown[]) {}
+      arrayBuffer() {
+        return Promise.resolve(new ArrayBuffer(5));
+      }
+    },
+  );
+  render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+  Socket.current.open();
+  Socket.current.reply();
+  const button = await screen.findByLabelText("Hold to speak");
+
+  // Two complete speak turns.
+  for (let turn = 0; turn < 2; turn++) {
+    fireEvent.pointerDown(button);
+    await waitFor(() => expect(Recorder.instances.length).toBe(turn + 1));
+    fireEvent.pointerUp(button);
+    await waitFor(() => expect(Recorder.instances[turn].stop).toHaveBeenCalled());
+  }
+
+  // The device is acquired once, at mount. Re-acquiring per turn is what put
+  // a getUserMedia delay in front of every answer and clipped its first words.
+  expect(getUserMedia).toHaveBeenCalledTimes(1);
+  // ...and is not released between turns, which is what made it recur.
+  expect(trackStop).not.toHaveBeenCalled();
+  // Echo cancellation matters: DeployIQ speaks through the same device's
+  // speakers while the microphone is live.
+  expect(getUserMedia.mock.calls[0][0]).toMatchObject({
+    audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
+  });
 });

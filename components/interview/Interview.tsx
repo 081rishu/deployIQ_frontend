@@ -51,7 +51,14 @@ export function Interview({
     recorderRef = useRef<MediaRecorder | null>(null),
     chunksRef = useRef<Blob[]>([]),
     player = useRef<HTMLAudioElement | null>(null),
-    pointerHeld = useRef(false);
+    pointerHeld = useRef(false),
+    // The microphone is acquired ONCE and held for the whole interview.
+    // getUserMedia takes 100-500ms; doing it inside the press handler meant
+    // recording began after the user had already started talking, so the
+    // opening words of every answer were never captured and the transcript
+    // came back mangled. Holding the promise makes a press effectively
+    // instant once the device is warm.
+    mic = useRef<Promise<MediaStream> | null>(null);
   // Keeps the latest state reachable from websocket callbacks. The effect
   // below runs once, so anything it closes over is frozen at mount; reading
   // `state` there would test the interview as it was on turn one.
@@ -82,6 +89,32 @@ export function Interview({
     playAudio(voiceResponse?.audio, () => setVoice(r.stop ? "completed" : "ready"));
     if (r.stop) onComplete(r.state);
   };
+  useEffect(() => {
+    if (!navigator.mediaDevices?.getUserMedia) return;
+    // Echo cancellation matters here specifically: DeployIQ's own replies play
+    // through the speakers while the microphone is live.
+    mic.current = navigator.mediaDevices
+      .getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        },
+      })
+      .catch((err) => {
+        mic.current = null;
+        throw err;
+      });
+    // Surface nothing yet: a refused permission should be reported when the
+    // user actually tries to speak, not as a banner before they have acted.
+    mic.current.catch(() => {});
+    const held = mic.current;
+    return () => {
+      void held?.then((s) => s.getTracks().forEach((t) => t.stop())).catch(() => {});
+    };
+  }, []);
+
   useEffect(() => {
     const url = process.env.NEXT_PUBLIC_VOICE_WS_URL;
     if (!url) {
@@ -173,7 +206,20 @@ export function Interview({
       return;
     }
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Already warm in the normal case, so this resolves in a microtask and
+      // recording starts on the press rather than a few hundred milliseconds
+      // into the answer. Re-requested only if the mount-time attempt failed.
+      if (!mic.current) {
+        mic.current = navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+      }
+      const stream = await mic.current;
       const mimeType = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : "";
@@ -186,7 +232,8 @@ export function Interview({
         if (e.data.size > 0) chunksRef.current.push(e.data);
       };
       recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
+        // The stream is NOT stopped here. Releasing the device after every
+        // turn meant paying the acquisition delay again on the next one.
         const blob = new Blob(chunksRef.current, { type: recorder.mimeType || "audio/webm" });
         if (blob.size < 2000) {
           setError(
@@ -207,6 +254,7 @@ export function Interview({
       setVoice("listening");
       if (!pointerHeld.current) recorder.stop();
     } catch {
+      mic.current = null;
       setError("Microphone access was not granted. You can continue by typing.");
       setVoice("paused");
     }
