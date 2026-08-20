@@ -1,5 +1,5 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Interview } from "./Interview";
 import type {
@@ -43,6 +43,7 @@ const response = (overrides: Partial<VoiceResponse> = {}) =>
   }) as VoiceResponse;
 class MockSocket {
   static instances: MockSocket[] = [];
+  static OPEN = 1;
   readyState = 1;
   sent: unknown[] = [];
   onopen: ((e: Event) => void) | null = null;
@@ -56,6 +57,11 @@ class MockSocket {
     this.sent.push(v);
   }
   close() {}
+  addEventListener(type: string, fn: (e: Event) => void) {
+    if (type === "open") this.onopen = fn;
+  }
+  removeEventListener() {}
+
   open() {
     this.onopen?.(new Event("open"));
   }
@@ -88,10 +94,15 @@ describe("voice interview", () => {
     const socket = MockSocket.instances[0];
     socket.open();
     expect(socket.url).toBe("wss://voice.example/ws");
-    expect(socket.sent).toContainEqual(
-      JSON.stringify({ action: "start", sector: "customer_support", problem: "tickets" }),
-    );
+    // The interview is started once, by /api/interview/start. A socket that
+    // sent "start" would run a second, independent first turn.
+    const sent = JSON.parse(String(socket.sent[0]));
+    expect(sent.action).toBe("resume");
+    expect(sent.state).toEqual(initial.state);
+    expect(sent.speak).toContain("What work does the team do?");
+    expect(socket.sent.map((m) => JSON.parse(String(m)).action)).not.toContain("start");
     const first = response({
+      type: "turn",
       acknowledgment: "Thanks",
       transcript: "We handle tickets",
       question: "How many?",
@@ -112,6 +123,34 @@ describe("voice interview", () => {
     });
     socket.message(terminal);
     await waitFor(() => expect(completed).toHaveBeenCalledWith(terminalState));
+  });
+  it("does not repeat the greeting when the socket resumes the REST interview", async () => {
+    render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);
+    const socket = MockSocket.instances[0];
+    socket.open();
+    // Faithful to what the OLD server sent: `action:"start"` ran a second,
+    // independent first turn, so the "ready" frame carried a fresh greeting
+    // and question. Applying that frame is what printed the greeting twice.
+    socket.message({
+      type: "ready",
+      state: initial.state,
+      context: initial.context,
+      status: "interviewing",
+      stop: false,
+      acknowledgment: "Hello! I'm here to help you explore how AI can help.",
+      question: "What work does the team do?",
+      updated_fields: [],
+    });
+    // Scoped to the transcript: the question also shows as the on-screen
+    // heading, which is not a duplicate.
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId("transcript")).getAllByText("What work does the team do?").length,
+      ).toBe(1),
+    );
+    expect(
+      within(screen.getByTestId("transcript")).queryByText(/here to help you explore/),
+    ).toBeNull();
   });
   it("shows controlled websocket and microphone errors", async () => {
     render(<Interview sector="customer_support" initial={initial} onComplete={vi.fn()} />);

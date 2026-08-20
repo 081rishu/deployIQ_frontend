@@ -45,6 +45,11 @@ class Socket {
   }
   send() {}
   close() {}
+  addEventListener(type: string, fn: (e: Event) => void) {
+    if (type === "open") this.onopen = fn;
+  }
+  removeEventListener() {}
+
   open() {
     this.onopen?.(new Event("open"));
   }

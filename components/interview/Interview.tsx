@@ -52,6 +52,24 @@ export function Interview({
     chunksRef = useRef<Blob[]>([]),
     player = useRef<HTMLAudioElement | null>(null),
     pointerHeld = useRef(false);
+  // Keeps the latest state reachable from websocket callbacks. The effect
+  // below runs once, so anything it closes over is frozen at mount; reading
+  // `state` there would test the interview as it was on turn one.
+  const stateRef = useRef(initial.state);
+  stateRef.current = state;
+
+  const playAudio = (b64: string | undefined, done: () => void) => {
+    if (!b64) {
+      done();
+      return;
+    }
+    setVoice("speaking");
+    const audio = new Audio(URL.createObjectURL(decodeAudio(b64)));
+    player.current = audio;
+    audio.onended = done;
+    void audio.play().catch(done);
+  };
+
   const apply = (r: InterviewResponse | VoiceResponse) => {
     setState(r.state);
     setContext(r.context);
@@ -61,13 +79,7 @@ export function Interview({
     if (transcript) setTurns((t) => [...t, { speaker: "You", text: transcript }]);
     if (r.acknowledgment) setTurns((t) => [...t, { speaker: "DeployIQ", text: r.acknowledgment! }]);
     if (r.question) setTurns((t) => [...t, { speaker: "DeployIQ", text: r.question! }]);
-    if (voiceResponse?.audio) {
-      setVoice("speaking");
-      const audio = new Audio(URL.createObjectURL(decodeAudio(voiceResponse.audio)));
-      player.current = audio;
-      audio.onended = () => setVoice(r.stop ? "completed" : "ready");
-      void audio.play().catch(() => setVoice(r.stop ? "completed" : "ready"));
-    } else setVoice(r.stop ? "completed" : "ready");
+    playAudio(voiceResponse?.audio, () => setVoice(r.stop ? "completed" : "ready"));
     if (r.stop) onComplete(r.state);
   };
   useEffect(() => {
@@ -77,20 +89,40 @@ export function Interview({
       setVoice("error");
       return;
     }
+    // React StrictMode mounts, cleans up, then remounts in development. The
+    // cleanup used to close a socket that was still CONNECTING, which surfaced
+    // as "closed before the connection is established" and flashed a genuine
+    // error banner at the user for a socket nobody was using.
+    let cancelled = false;
     const socket = new WebSocket(url);
     ws.current = socket;
     socket.onopen = () => {
+      if (cancelled) return;
       setVoice("ready");
-      socket.send(JSON.stringify({ action: "start", sector, problem: state.problem }));
+      // RESUME, not start. /api/interview/start has already run turn one and
+      // its greeting is on screen; `start` here would run a second, unrelated
+      // interview and duplicate every line of it. `speak` is only what the
+      // server said on that turn, sent back for text-to-speech.
+      socket.send(
+        JSON.stringify({
+          action: "resume",
+          state: initial.state,
+          context: initial.context,
+          speak: [initial.acknowledgment, initial.question].filter(Boolean).join(" "),
+        }),
+      );
     };
     socket.onerror = () => {
+      if (cancelled) return;
       setError("Voice connection could not be established. You can continue by typing.");
       setVoice("error");
     };
     socket.onclose = () => {
-      if (!state.complete) setVoice("disconnected");
+      if (cancelled) return;
+      if (!stateRef.current.complete) setVoice("disconnected");
     };
     socket.onmessage = (event) => {
+      if (cancelled) return;
       try {
         const raw = JSON.parse(String(event.data));
         if (raw.type === "error")
@@ -100,8 +132,14 @@ export function Interview({
               : raw.message || "Voice service error",
           );
         if (raw.type === "pong") return;
-        if (raw.type !== "ready" && raw.type !== "turn")
-          throw new Error("Unexpected voice response.");
+        if (raw.type === "ready") {
+          // Resume acknowledgement. The state is the one we sent and the
+          // greeting is already rendered, so play the audio and stop there —
+          // re-applying it is what produced the duplicate transcript.
+          playAudio(raw.audio, () => setVoice("ready"));
+          return;
+        }
+        if (raw.type !== "turn") throw new Error("Unexpected voice response.");
         apply(raw as VoiceResponse);
       } catch (err) {
         setError(
@@ -110,7 +148,18 @@ export function Interview({
         setVoice("error");
       }
     };
-    return () => socket.close();
+    return () => {
+      cancelled = true;
+      if (socket.readyState === WebSocket.OPEN) socket.close();
+      // Still connecting: closing now throws the console error above, so wait
+      // for the handshake and shut it down the moment it opens.
+      else socket.addEventListener("open", () => socket.close());
+    };
+    // Mount-once by design: one socket per interview. Everything read here
+    // is either a mount-time prop (`initial.*`, deliberately the turn-one
+    // values the resume frame must carry) or reached through stateRef, which
+    // is what keeps the callbacks from going stale.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   const stopRecording = () => {
     pointerHeld.current = false;
@@ -176,15 +225,15 @@ export function Interview({
     }
   };
   return (
-    <main className="mx-auto min-h-screen max-w-4xl px-5 py-7">
-      <header className="flex justify-between">
+    <main className="mx-auto flex h-[100dvh] max-w-4xl flex-col px-5 py-5">
+      <header className="flex shrink-0 justify-between">
         <b>DeployIQ</b>
         <span className="text-sm text-[var(--muted)]">
           Assessment · {sector === "customer_support" ? "Customer Support" : "Document Processing"}
         </span>
       </header>
-      <section className="mt-10 rounded-3xl bg-white p-6 shadow-sm ring-1 ring-[var(--line)] md:p-10">
-        <div className="flex min-h-[22rem] flex-col items-center justify-center text-center">
+      <section className="mt-5 flex min-h-0 flex-1 flex-col rounded-3xl bg-white p-5 shadow-sm ring-1 ring-[var(--line)] md:p-7">
+        <div className="flex shrink-0 flex-col items-center justify-center py-4 text-center">
           <div
             className={`pulse mx-auto flex h-20 w-20 items-center justify-center rounded-full bg-[var(--brand-soft)] text-3xl text-[var(--brand)]`}
           >
@@ -212,14 +261,15 @@ export function Interview({
         {error && (
           <div
             role="alert"
-            className="mt-6 rounded-lg bg-[#fff4f4] p-4 text-sm text-[var(--danger)]"
+            className="mt-4 shrink-0 rounded-lg bg-[#fff4f4] p-4 text-sm text-[var(--danger)]"
           >
             {error}
           </div>
         )}
         <div
           aria-live="polite"
-          className="mt-8 max-h-[26rem] space-y-4 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5 lg:mt-0"
+          data-testid="transcript"
+          className="mt-4 min-h-0 flex-1 space-y-4 overflow-y-auto rounded-xl border border-[var(--line)] bg-[var(--surface)] p-5"
         >
           {turns.map((t, i) => (
             <div key={i} className={t.speaker === "You" ? "text-right" : ""}>
@@ -239,7 +289,7 @@ export function Interview({
           ))}
         </div>
         {mode === "voice" ? (
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-3">
+          <div className="mt-4 flex shrink-0 flex-wrap items-center justify-center gap-3">
             <button
               aria-label="Hold to speak"
               onPointerDown={startRecording}
@@ -259,7 +309,7 @@ export function Interview({
             </button>
           </div>
         ) : (
-          <form onSubmit={textTurn} className="mt-7 flex gap-2">
+          <form onSubmit={textTurn} className="mt-4 flex shrink-0 gap-2">
             <label className="sr-only" htmlFor="message">
               Your response
             </label>
@@ -280,7 +330,7 @@ export function Interview({
             </button>
           </form>
         )}
-        <div className="mt-8 flex justify-between border-t pt-5">
+        <div className="mt-4 flex shrink-0 justify-between border-t pt-4">
           <button onClick={() => setVoice("paused")} className="text-sm text-[var(--muted)]">
             Pause
           </button>
