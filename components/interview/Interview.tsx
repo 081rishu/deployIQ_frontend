@@ -19,10 +19,16 @@ type VoiceState =
   | "error"
   | "disconnected";
 type Turn = { speaker: "You" | "DeployIQ"; text: string };
-function decodeAudio(data: string) {
+function decodeAudio(data: string, format = "mp3") {
   const bin = atob(data),
     bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-  return new Blob([bytes], { type: "audio/mpeg" });
+  // The container is whatever the provider produced — Groq's Orpheus returns
+  // WAV, OpenAI mp3 — so the server sends it rather than the client guessing.
+  const mime =
+    ({ wav: "audio/wav", opus: "audio/ogg", flac: "audio/flac" } as Record<string, string>)[
+      format
+    ] ?? "audio/mpeg";
+  return new Blob([bytes], { type: mime });
 }
 export function Interview({
   sector,
@@ -117,13 +123,18 @@ export function Interview({
     if (typeof window !== "undefined") window.speechSynthesis?.cancel();
   };
 
-  const playAudio = (b64: string | undefined, done: () => void, fallbackText = "") => {
+  const playAudio = (
+    b64: string | undefined,
+    done: () => void,
+    fallbackText = "",
+    format = "mp3",
+  ) => {
     if (!b64) {
       speakLocally(fallbackText, done);
       return;
     }
     setVoice("speaking");
-    const audio = new Audio(URL.createObjectURL(decodeAudio(b64)));
+    const audio = new Audio(URL.createObjectURL(decodeAudio(b64, format)));
     player.current = audio;
     audio.onended = done;
     // A server voice that will not play is not a reason to go silent.
@@ -144,6 +155,7 @@ export function Interview({
       voiceResponse?.audio,
       () => setVoice(r.stop ? "completed" : "ready"),
       [r.acknowledgment, r.question].filter(Boolean).join(" "),
+      voiceResponse?.audio_format,
     );
     if (r.stop) onComplete(r.state);
   };
@@ -265,7 +277,7 @@ export function Interview({
           // Resume acknowledgement. The state is the one we sent and the
           // greeting is already rendered, so play the audio and stop there —
           // re-applying it is what produced the duplicate transcript.
-          playAudio(raw.audio, () => setVoice("ready"), initialSpeech);
+          playAudio(raw.audio, () => setVoice("ready"), initialSpeech, raw.audio_format);
           return;
         }
         if (raw.type !== "turn") throw new Error("Unexpected voice response.");

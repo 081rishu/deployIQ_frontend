@@ -76,6 +76,11 @@ export interface VoiceResponse extends InterviewResponse {
   type: "ready" | "turn";
   transcript?: string;
   audio?: string;
+  // The container the provider produced — "wav" from Groq's Orpheus, "mp3"
+  // from OpenAI. Sent so the client does not have to guess the MIME type.
+  audio_format?: string;
+  // True when no speech provider was available; the client speaks locally.
+  speech_unavailable?: boolean;
 }
 export type FigureStatus = "known" | "absent" | "not_computable";
 export type RangeSemantics = "envelope" | "scenario" | "point" | "category";
